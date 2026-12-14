@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Dict, List, Sequence, Set, Tuple
 
 DEFAULT_SEED = 42
+DEFAULT_NUM_MERCHANTS = 40
 DEFAULT_INITIAL_ORDERS = 50_000
 DEFAULT_INCREMENTAL_ORDERS = 15_000
 
@@ -116,6 +117,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         description="Generate deterministic synthetic payment batches (initial + 2 incremental CDC)."
     )
     parser.add_argument(
+        "--num-merchants",
+        type=int,
+        default=DEFAULT_NUM_MERCHANTS,
+        help=f"Number of unique merchants in catalog (default: {DEFAULT_NUM_MERCHANTS})",
+    )
+    parser.add_argument(
         "--initial-orders",
         type=int,
         default=DEFAULT_INITIAL_ORDERS,
@@ -145,8 +152,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Do not delete existing files inside --output-dir before generating.",
     )
     args = parser.parse_args(argv)
-    if args.initial_orders < 50 or args.incremental_orders < 20:
-        parser.error("--initial-orders must be >= 50 and --incremental-orders >= 20.")
+    if args.num_merchants < 1 or args.initial_orders < 50 or args.incremental_orders < 20:
+        parser.error("--num-merchants >= 1, --initial-orders >= 50, and --incremental-orders >= 20.")
     return args
 
 
@@ -161,31 +168,62 @@ def clean_output_dir(output_dir: Path) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
 
-def build_merchants(base_ts: datetime) -> List[Dict[str, str]]:
-    """Create a deterministic catalog of 10 merchants with contracted MDR rates."""
-    specs = [
-        ("MRC-1001", "Apex Electronics Retail", "5732", "USD", "0.0210", "0.1800", 1),
-        ("MRC-1002", "Nimbus Cloud SaaS", "5734", "USD", "0.0250", "0.1800", 1),
-        ("MRC-1003", "Horizon Travel & Air", "4511", "USD", "0.0275", "0.1800", 2),
-        ("MRC-1004", "FreshCart Grocers", "5411", "USD", "0.0150", "0.1800", 1),
-        ("MRC-1005", "Pulse Fitness Club", "7997", "USD", "0.0225", "0.1800", 1),
-        ("MRC-1006", "Lumina Luxury Apparel", "5651", "USD", "0.0240", "0.1800", 2),
-        ("MRC-1007", "ByteStream Gaming", "5816", "USD", "0.0290", "0.1800", 1),
-        ("MRC-1008", "Metro Health Pharmacy", "5912", "USD", "0.0185", "0.1800", 1),
-        ("MRC-1009", "Verde Home Furnishings", "5712", "USD", "0.0220", "0.1800", 2),
-        ("MRC-1010", "Summit Auto Parts", "5533", "USD", "0.0200", "0.1800", 1),
+def build_merchants(base_ts: datetime, num_merchants: int, seed: int) -> List[Dict[str, str]]:
+    """Create a deterministic catalog of merchants with varied MCCs and MDR fee tiers."""
+    base_specs = [
+        ("Apex Electronics Retail", "5732", "0.0210", 1),
+        ("Nimbus Cloud SaaS", "5734", "0.0250", 1),
+        ("Horizon Travel & Air", "4511", "0.0275", 2),
+        ("FreshCart Grocers", "5411", "0.0150", 1),
+        ("Pulse Fitness Club", "7997", "0.0225", 1),
+        ("Lumina Luxury Apparel", "5651", "0.0240", 2),
+        ("ByteStream Gaming", "5816", "0.0290", 1),
+        ("Metro Health Pharmacy", "5912", "0.0185", 1),
+        ("Verde Home Furnishings", "5712", "0.0220", 2),
+        ("Summit Auto Parts", "5533", "0.0200", 1),
     ]
+    prefixes = (
+        "Atlas", "Beacon", "Crest", "Delta", "Echo", "Frontier", "Glide", "Harbor",
+        "Ion", "Junction", "Kinetix", "Latitude", "Meridian", "Nova", "Orbit",
+        "Pinnacle", "Quantum", "Redwood", "Solstice", "Terra", "Upland", "Vanguard",
+        "Wave", "Zenith", "Aurora", "Bridge", "Cobalt", "Everest", "Fusion", "Granite",
+    )
+    verticals = (
+        ("Digital Media", "5815", "0.0260", 1),
+        ("Logistics Express", "4215", "0.0195", 1),
+        ("Boutique Fashion", "5691", "0.0235", 2),
+        ("Enterprise Software", "7372", "0.0245", 1),
+        ("Hospitality Group", "7011", "0.0270", 2),
+        ("Specialty Coffee", "5814", "0.0175", 1),
+        ("Telecom Services", "4814", "0.0165", 1),
+        ("Online Education", "8299", "0.0215", 1),
+        ("Sporting Goods", "5941", "0.0225", 2),
+        ("Pet Supplies", "5995", "0.0190", 1),
+    )
+
+    m_rng = random.Random(seed)
     rows: List[Dict[str, str]] = []
-    for idx, (mid, name, mcc, ccy, mdr, tax, cycle) in enumerate(specs):
-        created = base_ts - timedelta(days=30 - idx)
+    for idx in range(num_merchants):
+        merchant_id = f"MRC-{1001 + idx}"
+        if idx < len(base_specs):
+            name, mcc, mdr, cycle = base_specs[idx]
+        else:
+            p_idx = (idx - len(base_specs)) % len(prefixes)
+            v_idx = (idx - len(base_specs)) % len(verticals)
+            vertical_name, mcc, base_mdr, cycle = verticals[v_idx]
+            name = f"{prefixes[p_idx]} {vertical_name}"
+            jitter = Decimal(m_rng.choice((-15, -10, 0, 10, 15))) / Decimal("10000")
+            mdr = str((Decimal(base_mdr) + jitter).quantize(FOUR_PLACES))
+
+        created = base_ts - timedelta(days=60 - (idx % 45))
         rows.append(
             {
-                "merchant_id": mid,
+                "merchant_id": merchant_id,
                 "merchant_name": name,
                 "mcc_code": mcc,
-                "settlement_currency": ccy,
+                "settlement_currency": "USD",
                 "contracted_mdr_rate": str(Decimal(mdr).quantize(FOUR_PLACES)),
-                "tax_rate_on_fee": str(Decimal(tax).quantize(FOUR_PLACES)),
+                "tax_rate_on_fee": "0.1800",
                 "settlement_cycle_days": str(cycle),
                 "status": "ACTIVE",
                 "created_at": fmt_ts(created),
@@ -205,6 +243,7 @@ def write_csv(path: Path, fieldnames: List[str], rows: List[Dict[str, str]]) -> 
 
 
 def generate_all_batches(
+    num_merchants: int,
     initial_orders: int,
     incremental_orders: int,
     seed: int,
@@ -218,7 +257,7 @@ def generate_all_batches(
     rng = random.Random(seed)
     base_ts = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
 
-    merchants = build_merchants(base_ts)
+    merchants = build_merchants(base_ts, num_merchants=num_merchants, seed=seed)
     merchant_rates = {
         m["merchant_id"]: (
             m["settlement_currency"],
@@ -682,6 +721,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     start = time.perf_counter()
     batch_stats = generate_all_batches(
+        num_merchants=args.num_merchants,
         initial_orders=args.initial_orders,
         incremental_orders=args.incremental_orders,
         seed=args.seed,
