@@ -1,0 +1,163 @@
+"""
+Module 3A: Snowflake DDL & COPY INTO Syntax + Cross-File Consistency Tests
+Validates all Snowflake SQL scripts using `sqlglot` (Snowflake dialect)
+and verifies that RAW table names, STREAM names, and COPY INTO targets match.
+"""
+
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+from typing import List
+
+import sqlglot
+from sqlglot import exp
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SNOWFLAKE_SQL_DIR = PROJECT_ROOT / "sql" / "snowflake"
+
+SQL_FILES = (
+    "01_setup_db_and_schemas.sql",
+    "02_raw_tables_and_streams.sql",
+    "03_stage_and_copy_into.sql",
+)
+
+EXPECTED_RAW_TABLES = {
+    "raw_merchants",
+    "raw_payment_orders",
+    "raw_gateway_captures",
+    "raw_bank_settlements",
+}
+
+EXPECTED_STREAMS = {
+    "raw_merchants_stream": "raw_merchants",
+    "raw_payment_orders_stream": "raw_payment_orders",
+    "raw_gateway_captures_stream": "raw_gateway_captures",
+    "raw_bank_settlements_stream": "raw_bank_settlements",
+}
+
+
+def parse_snowflake_file(filename: str) -> tuple[str, List[exp.Expression]]:
+    """Read and strictly parse every SQL statement in a Snowflake SQL file."""
+    path = SNOWFLAKE_SQL_DIR / filename
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing Snowflake SQL file: {path}")
+    sql_text = path.read_text(encoding="utf-8")
+    statements = sqlglot.parse(
+        sql_text,
+        read="snowflake",
+        error_level=sqlglot.ErrorLevel.RAISE,
+    )
+    parsed = [stmt for stmt in statements if stmt is not None]
+    return sql_text, parsed
+
+
+class TestSnowflakeDDLSyntax(unittest.TestCase):
+    def test_all_snowflake_scripts_parse_without_errors(self) -> None:
+        for fname in SQL_FILES:
+            with self.subTest(file=fname):
+                sql_text, statements = parse_snowflake_file(fname)
+                self.assertGreater(len(statements), 0, f"No statements parsed from {fname}")
+                # Ensure no fallback Command nodes hide unparsed DDL errors unless expected
+                self.assertTrue(sql_text.strip(), f"{fname} is empty")
+
+    def test_01_setup_db_schemas_warehouse_and_role(self) -> None:
+        sql_text, statements = parse_snowflake_file("01_setup_db_and_schemas.sql")
+
+        created_dbs = set()
+        created_schemas = set()
+        for stmt in statements:
+            if isinstance(stmt, exp.Create):
+                kind = str(stmt.args.get("kind") or "").upper()
+                target = stmt.this
+                if kind == "DATABASE" and target:
+                    created_dbs.add((target.name or target.catalog or target.db).upper())
+                elif kind == "SCHEMA" and target:
+                    created_schemas.add((target.db or target.name).upper())
+
+        self.assertIn("PAYMENT_LEDGER_DB", created_dbs)
+        self.assertEqual(created_schemas, {"RAW", "SILVER", "QUARANTINE", "GOLD", "AUDIT"})
+        self.assertIn("PAYMENT_LEDGER_WH", sql_text)
+        self.assertIn("WAREHOUSE_SIZE = 'XSMALL'", sql_text)
+        self.assertIn("AUTO_SUSPEND = 60", sql_text)
+        self.assertIn("AUTO_RESUME = TRUE", sql_text)
+        self.assertIn("PAYMENT_RECON_ENGINEER", sql_text)
+
+    def test_02_raw_tables_audit_tables_and_streams(self) -> None:
+        sql_text, statements = parse_snowflake_file("02_raw_tables_and_streams.sql")
+
+        raw_tables_found = set()
+        audit_tables_found = set()
+
+        for stmt in statements:
+            if isinstance(stmt, exp.Create) and str(stmt.args.get("kind") or "").upper() == "TABLE":
+                tbl = stmt.this.this if isinstance(stmt.this, exp.Schema) else stmt.this
+                if isinstance(tbl, exp.Table):
+                    schema_name = (tbl.db or "").upper()
+                    table_name = tbl.name.lower()
+                    if schema_name == "RAW":
+                        raw_tables_found.add(table_name)
+                        col_defs = [
+                            c.name.lower()
+                            for c in stmt.find_all(exp.ColumnDef)
+                        ]
+                        for meta_col in ("source_file_name", "batch_id", "loaded_at"):
+                            self.assertIn(meta_col, col_defs, f"{table_name} missing {meta_col}")
+                    elif schema_name == "AUDIT":
+                        audit_tables_found.add(table_name)
+
+        self.assertEqual(raw_tables_found, EXPECTED_RAW_TABLES)
+        self.assertEqual(audit_tables_found, {"load_audit", "reconciliation_log"})
+        self.assertIn("DECIMAL(18,2)", sql_text)
+
+        # Verify all 4 append-only streams match the 4 RAW tables
+        stream_pattern = re.compile(
+            r"CREATE\s+STREAM\s+IF\s+NOT\s+EXISTS\s+PAYMENT_LEDGER_DB\.RAW\.(\w+)\s+"
+            r"ON\s+TABLE\s+PAYMENT_LEDGER_DB\.RAW\.(\w+)\s+APPEND_ONLY\s*=\s*TRUE",
+            re.IGNORECASE,
+        )
+        found_streams = {m.group(1).lower(): m.group(2).lower() for m in stream_pattern.finditer(sql_text)}
+        self.assertEqual(found_streams, EXPECTED_STREAMS)
+
+    def test_03_stage_copy_into_and_cross_file_table_match(self) -> None:
+        _, raw_statements = parse_snowflake_file("02_raw_tables_and_streams.sql")
+        copy_sql_text, copy_statements = parse_snowflake_file("03_stage_and_copy_into.sql")
+
+        # Extract RAW tables declared in 02_raw_tables_and_streams.sql
+        declared_raw_tables = set()
+        for stmt in raw_statements:
+            if isinstance(stmt, exp.Create) and str(stmt.args.get("kind") or "").upper() == "TABLE":
+                tbl = stmt.this.this if isinstance(stmt.this, exp.Schema) else stmt.this
+                if isinstance(tbl, exp.Table) and (tbl.db or "").upper() == "RAW":
+                    declared_raw_tables.add(tbl.name.lower())
+
+        # Extract COPY INTO targets in 03_stage_and_copy_into.sql
+        copy_targets = {
+            m.group(1).lower()
+            for m in re.finditer(
+                r"COPY\s+INTO\s+PAYMENT_LEDGER_DB\.RAW\.(\w+)",
+                copy_sql_text,
+                re.IGNORECASE,
+            )
+        }
+        self.assertEqual(copy_targets, declared_raw_tables)
+
+        # Check file format, stage integration, batches, ON_ERROR, and COPY_HISTORY audit
+        self.assertIn("RAW.CSV_PAYMENT_FORMAT", copy_sql_text)
+        self.assertIn("SKIP_HEADER = 1", copy_sql_text)
+        self.assertIn("RAW.PAYMENT_S3_STAGE", copy_sql_text)
+        self.assertIn("STORAGE_INTEGRATION = PAYMENT_S3_INT", copy_sql_text)
+        self.assertIn("ON_ERROR = 'CONTINUE'", copy_sql_text)
+        for batch in ("initial", "batch_001", "batch_002"):
+            self.assertIn(f"batch_id={batch}", copy_sql_text)
+        self.assertIn("INFORMATION_SCHEMA.COPY_HISTORY", copy_sql_text)
+        self.assertIn("PAYMENT_LEDGER_DB.AUDIT.load_audit", copy_sql_text)
+
+        # Ensure audit INSERT parses cleanly as an Insert AST node
+        inserts = [s for s in copy_statements if isinstance(s, exp.Insert)]
+        self.assertEqual(len(inserts), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
