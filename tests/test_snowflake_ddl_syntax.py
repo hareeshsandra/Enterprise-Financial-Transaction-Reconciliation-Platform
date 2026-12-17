@@ -23,6 +23,7 @@ SQL_FILES = (
     "03_stage_and_copy_into.sql",
     "04_silver_merge_and_quarantine.sql",
     "05_scd_type2_merchants.sql",
+    "06_streams_and_tasks_dag.sql",
 )
 
 EXPECTED_RAW_TABLES = {
@@ -228,6 +229,58 @@ class TestSnowflakeDDLSyntax(unittest.TestCase):
         for dml in dml_statements:
             parsed = sqlglot.parse_one(dml, read="snowflake", error_level=sqlglot.ErrorLevel.RAISE)
             self.assertIsNotNone(parsed)
+
+    def test_06_streams_and_tasks_dag(self) -> None:
+        raw_sql, _ = parse_snowflake_file("02_raw_tables_and_streams.sql")
+        silver_sql, _ = parse_snowflake_file("04_silver_merge_and_quarantine.sql")
+        scd2_sql, _ = parse_snowflake_file("05_scd_type2_merchants.sql")
+        dag_sql, dag_stmts = parse_snowflake_file("06_streams_and_tasks_dag.sql")
+
+        self.assertGreaterEqual(len(dag_stmts), 6)
+
+        # 1. Verify stream names in 06 match all 4 streams declared in 02
+        declared_streams = {
+            m.group(1).lower()
+            for m in re.finditer(
+                r"CREATE\s+STREAM\s+IF\s+NOT\s+EXISTS\s+PAYMENT_LEDGER_DB\.RAW\.(\w+)",
+                raw_sql,
+                re.IGNORECASE,
+            )
+        }
+        referenced_streams = {
+            m.group(1).lower()
+            for m in re.finditer(
+                r"SYSTEM\$STREAM_HAS_DATA\s*\(\s*'RAW\.(\w+)'\s*\)",
+                dag_sql,
+                re.IGNORECASE,
+            )
+        }
+        self.assertEqual(referenced_streams, declared_streams)
+
+        # 2. Verify stored procedure calls in 06 match procs declared in 04 and 05
+        proc_04 = re.search(r"CREATE\s+OR\s+REPLACE\s+PROCEDURE\s+PAYMENT_LEDGER_DB\.(AUDIT\.\w+)\(\)", silver_sql)
+        proc_05 = re.search(r"CREATE\s+OR\s+REPLACE\s+PROCEDURE\s+PAYMENT_LEDGER_DB\.(AUDIT\.\w+)\(\)", scd2_sql)
+        self.assertIsNotNone(proc_04)
+        self.assertIsNotNone(proc_05)
+        self.assertIn(f"CALL {proc_04.group(1)}();", dag_sql)
+        self.assertIn(f"CALL {proc_05.group(1)}();", dag_sql)
+
+        # 3. Verify root/child task definitions, schedule, warehouse, and AFTER dependency
+        self.assertIn("CREATE OR REPLACE TASK AUDIT.TASK_RUN_SILVER_ELT", dag_sql)
+        self.assertIn("WAREHOUSE = PAYMENT_LEDGER_WH", dag_sql)
+        self.assertIn("SCHEDULE = '5 MINUTE'", dag_sql)
+        self.assertIn("CREATE OR REPLACE TASK AUDIT.TASK_UPDATE_MERCHANT_SCD2", dag_sql)
+        self.assertIn("AFTER AUDIT.TASK_RUN_SILVER_ELT", dag_sql)
+
+        # 4. Verify child-first ALTER TASK ... RESUME ordering
+        resumed_tasks = [
+            m.group(1).upper()
+            for m in re.finditer(r"ALTER\s+TASK\s+(AUDIT\.\w+)\s+RESUME\s*;", dag_sql, re.IGNORECASE)
+        ]
+        self.assertEqual(
+            resumed_tasks,
+            ["AUDIT.TASK_UPDATE_MERCHANT_SCD2", "AUDIT.TASK_RUN_SILVER_ELT"],
+        )
 
 
 if __name__ == "__main__":
