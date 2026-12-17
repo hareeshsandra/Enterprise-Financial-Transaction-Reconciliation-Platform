@@ -21,6 +21,8 @@ SQL_FILES = (
     "01_setup_db_and_schemas.sql",
     "02_raw_tables_and_streams.sql",
     "03_stage_and_copy_into.sql",
+    "04_silver_merge_and_quarantine.sql",
+    "05_scd_type2_merchants.sql",
 )
 
 EXPECTED_RAW_TABLES = {
@@ -157,6 +159,75 @@ class TestSnowflakeDDLSyntax(unittest.TestCase):
         # Ensure audit INSERT parses cleanly as an Insert AST node
         inserts = [s for s in copy_statements if isinstance(s, exp.Insert)]
         self.assertEqual(len(inserts), 1)
+
+    def test_04_silver_merge_quarantine_and_procedure(self) -> None:
+        sql_text, statements = parse_snowflake_file("04_silver_merge_and_quarantine.sql")
+
+        created_tables: dict[str, set[str]] = {"SILVER": set(), "QUARANTINE": set()}
+        for stmt in statements:
+            if isinstance(stmt, exp.Create) and str(stmt.args.get("kind") or "").upper() == "TABLE":
+                tbl = stmt.this.this if isinstance(stmt.this, exp.Schema) else stmt.this
+                if isinstance(tbl, exp.Table):
+                    schema_name = (tbl.db or "").upper()
+                    if schema_name in created_tables:
+                        created_tables[schema_name].add(tbl.name.lower())
+
+        self.assertEqual(
+            created_tables["QUARANTINE"],
+            {"q_merchants", "q_payment_orders", "q_gateway_captures", "q_bank_settlements"},
+        )
+        self.assertEqual(
+            created_tables["SILVER"],
+            {
+                "stg_raw_merchants",
+                "stg_raw_payment_orders",
+                "stg_raw_gateway_captures",
+                "stg_raw_bank_settlements",
+                "dim_merchants_base",
+                "fct_orders",
+                "fct_gateway_captures",
+                "fct_bank_settlements",
+            },
+        )
+        self.assertIn("AUDIT.SP_RUN_SILVER_ELT()", sql_text)
+        self.assertIn("MDR_FEE_DISCREPANCY", sql_text)
+        for stream_name in EXPECTED_STREAMS:
+            self.assertIn(stream_name, sql_text)
+
+        # Parse every inner DELETE / INSERT / MERGE inside SP_RUN_SILVER_ELT()
+        body_match = re.search(r"\$\$(.*?)\$\$", sql_text, re.DOTALL)
+        self.assertIsNotNone(body_match, "Expected $$ procedure body in 04_silver_merge_and_quarantine.sql")
+        body = body_match.group(1)
+        dml_statements = re.findall(r"((?:DELETE\s+FROM|INSERT\s+INTO|MERGE\s+INTO)\b.*?;)", body, re.DOTALL)
+        self.assertGreaterEqual(len(dml_statements), 12)
+        for dml in dml_statements:
+            with self.subTest(dml=dml[:60]):
+                parsed = sqlglot.parse_one(dml, read="snowflake", error_level=sqlglot.ErrorLevel.RAISE)
+                self.assertIsNotNone(parsed)
+
+    def test_05_scd_type2_merchants(self) -> None:
+        sql_text, statements = parse_snowflake_file("05_scd_type2_merchants.sql")
+
+        silver_tables = set()
+        for stmt in statements:
+            if isinstance(stmt, exp.Create) and str(stmt.args.get("kind") or "").upper() == "TABLE":
+                tbl = stmt.this.this if isinstance(stmt.this, exp.Schema) else stmt.this
+                if isinstance(tbl, exp.Table) and (tbl.db or "").upper() == "SILVER":
+                    silver_tables.add(tbl.name.lower())
+
+        self.assertIn("merchant_fee_history", silver_tables)
+        for required_col in ("mdr_pct", "settlement_tier", "valid_from", "valid_to", "is_current"):
+            self.assertIn(required_col, sql_text)
+        self.assertIn("AUDIT.SP_SYNC_MERCHANT_SCD2()", sql_text)
+
+        body_match = re.search(r"\$\$(.*?)\$\$", sql_text, re.DOTALL)
+        self.assertIsNotNone(body_match, "Expected $$ procedure body in 05_scd_type2_merchants.sql")
+        body = body_match.group(1)
+        dml_statements = re.findall(r"((?:INSERT\s+INTO|MERGE\s+INTO)\b.*?;)", body, re.DOTALL)
+        self.assertEqual(len(dml_statements), 2)
+        for dml in dml_statements:
+            parsed = sqlglot.parse_one(dml, read="snowflake", error_level=sqlglot.ErrorLevel.RAISE)
+            self.assertIsNotNone(parsed)
 
 
 if __name__ == "__main__":
