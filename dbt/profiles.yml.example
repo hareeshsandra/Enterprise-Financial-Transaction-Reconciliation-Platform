@@ -1,0 +1,23 @@
+# Copy this file to `dbt/profiles.yml` (git-ignored) for local or production runs.
+# Production Snowflake profile reads credentials from `.env` / environment variables.
+
+payment_ledger_reconciliation:
+  target: local_duckdb
+  outputs:
+    local_duckdb:
+      type: duckdb
+      path: 'local_ledger.duckdb'
+      schema: gold
+      threads: 4
+
+    prod_snowflake:
+      type: snowflake
+      account: "{{ env_var('SNOWFLAKE_ACCOUNT') }}"
+      user: "{{ env_var('SNOWFLAKE_USER') }}"
+      password: "{{ env_var('SNOWFLAKE_PASSWORD') }}"
+      role: "{{ env_var('SNOWFLAKE_ROLE', 'PAYMENT_RECON_ENGINEER') }}"
+      warehouse: "{{ env_var('SNOWFLAKE_WAREHOUSE', 'PAYMENT_LEDGER_WH') }}"
+      database: "{{ env_var('SNOWFLAKE_DATABASE', 'PAYMENT_LEDGER_DB') }}"
+      schema: GOLD
+      threads: 4
+      client_session_keep_alive: false

@@ -1,0 +1,59 @@
+version: 2
+
+sources:
+  - name: silver
+    description: "Conformed, deduplicated, and SCD2-versioned Silver ledger tables in PAYMENT_LEDGER_DB.SILVER."
+    database: "{{ 'PAYMENT_LEDGER_DB' if target.type == 'snowflake' else target.database }}"
+    schema: "{{ 'SILVER' if target.type == 'snowflake' else 'silver' }}"
+    tables:
+      - name: dim_merchants_base
+        description: "Latest merchant master attributes and contracted MDR rates."
+        columns:
+          - name: merchant_id
+            tests:
+              - not_null
+              - unique
+      - name: merchant_fee_history
+        description: "SCD Type 2 history of merchant MDR fee rates and settlement tiers."
+        columns:
+          - name: merchant_id
+            tests:
+              - not_null
+          - name: valid_from
+            tests:
+              - not_null
+      - name: fct_orders
+        description: "Deduplicated customer payment orders (latest CDC snapshot per order_id)."
+        columns:
+          - name: order_id
+            tests:
+              - not_null
+              - unique
+      - name: fct_gateway_captures
+        description: "Deduplicated gateway capture callbacks (earliest valid capture per gateway_txn_id)."
+        columns:
+          - name: gateway_txn_id
+            tests:
+              - not_null
+              - unique
+      - name: fct_bank_settlements
+        description: "Validated bank settlements, late T+1/T+2 arrivals, and post-settlement reversals."
+        columns:
+          - name: settlement_id
+            tests:
+              - not_null
+              - unique
+
+  - name: quarantine
+    description: "Rejected and discrepant ledger records isolated in PAYMENT_LEDGER_DB.QUARANTINE."
+    database: "{{ 'PAYMENT_LEDGER_DB' if target.type == 'snowflake' else target.database }}"
+    schema: "{{ 'QUARANTINE' if target.type == 'snowflake' else 'quarantine' }}"
+    tables:
+      - name: q_merchants
+        description: "Quarantined merchant records failing null/MDR validation."
+      - name: q_payment_orders
+        description: "Quarantined order records with null keys or non-positive gross amount."
+      - name: q_gateway_captures
+        description: "Quarantined gateway capture records failing key or non-negative amount checks."
+      - name: q_bank_settlements
+        description: "Quarantined bank settlement records including MDR_FEE_DISCREPANCY rows."
