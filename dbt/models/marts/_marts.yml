@@ -1,0 +1,247 @@
+version: 2
+
+models:
+  - name: fct_payment_settlements
+    description: "Line-level 3-way reconciliation fact table (Orders -> Captures -> Settlements -> point-in-time Merchant SCD2 fee tier)."
+    config:
+      contract:
+        enforced: true
+    columns:
+      - name: settlement_line_key
+        data_type: varchar
+        constraints:
+          - type: not_null
+        tests:
+          - not_null
+          - unique
+      - name: order_id
+        data_type: varchar
+        constraints:
+          - type: not_null
+        tests:
+          - not_null
+      - name: capture_id
+        data_type: varchar
+      - name: settlement_id
+        data_type: varchar
+      - name: merchant_id
+        data_type: varchar
+        constraints:
+          - type: not_null
+        tests:
+          - not_null
+      - name: merchant_name
+        data_type: varchar
+      - name: mcc_code
+        data_type: varchar
+      - name: settlement_tier
+        data_type: varchar
+      - name: payment_method
+        data_type: varchar
+      - name: gateway_name
+        data_type: varchar
+      - name: gateway_txn_id
+        data_type: varchar
+      - name: currency
+        data_type: varchar
+      - name: order_status
+        data_type: varchar
+      - name: capture_status
+        data_type: varchar
+      - name: settlement_type
+        data_type: varchar
+      - name: order_date
+        data_type: date
+      - name: order_timestamp
+        data_type: timestamp
+      - name: callback_received_at
+        data_type: timestamp
+      - name: settlement_date
+        data_type: date
+      - name: settled_at
+        data_type: timestamp
+      - name: mdr_pct
+        data_type: decimal(6,4)
+      - name: order_gross_amount
+        data_type: decimal(18,2)
+      - name: captured_amount
+        data_type: decimal(18,2)
+      - name: gateway_fee_amount
+        data_type: decimal(18,2)
+      - name: gross_amount
+        data_type: decimal(18,2)
+      - name: expected_fee
+        data_type: decimal(18,2)
+      - name: actual_fee_amount
+        data_type: decimal(18,2)
+      - name: tax_amount
+        data_type: decimal(18,2)
+      - name: net_settled
+        data_type: decimal(18,2)
+      - name: fee_variance
+        data_type: decimal(18,2)
+      - name: settlement_lag_days
+        data_type: integer
+      - name: recon_status
+        data_type: varchar
+        constraints:
+          - type: not_null
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['MATCHED', 'LATE_SETTLEMENT', 'FEE_VARIANCE', 'REVERSED', 'UNSETTLED']
+
+  - name: mart_daily_ledger_reconciliation
+    description: "Daily merchant-level rollup of gross order volume, captures, net settlements, MDR fees, tax, reversals, variance, and match rate."
+    config:
+      contract:
+        enforced: true
+    columns:
+      - name: daily_merchant_key
+        data_type: varchar
+        constraints:
+          - type: not_null
+        tests:
+          - not_null
+          - unique
+      - name: recon_date
+        data_type: date
+        constraints:
+          - type: not_null
+        tests:
+          - not_null
+      - name: merchant_id
+        data_type: varchar
+        constraints:
+          - type: not_null
+        tests:
+          - not_null
+      - name: merchant_name
+        data_type: varchar
+      - name: mcc_code
+        data_type: varchar
+      - name: settlement_currency
+        data_type: varchar
+      - name: total_orders_count
+        data_type: bigint
+      - name: settled_orders_count
+        data_type: bigint
+      - name: gross_order_volume
+        data_type: decimal(18,2)
+      - name: captured_volume
+        data_type: decimal(18,2)
+      - name: settled_net_amount
+        data_type: decimal(18,2)
+      - name: total_mdr_fees
+        data_type: decimal(18,2)
+      - name: total_tax_amount
+        data_type: decimal(18,2)
+      - name: total_reversals_amount
+        data_type: decimal(18,2)
+      - name: total_fee_variance
+        data_type: decimal(18,2)
+      - name: matched_count
+        data_type: bigint
+      - name: late_settlement_count
+        data_type: bigint
+      - name: fee_variance_count
+        data_type: bigint
+      - name: reversed_count
+        data_type: bigint
+      - name: unsettled_count
+        data_type: bigint
+      - name: match_rate_pct
+        data_type: decimal(6,2)
+
+  - name: mart_unreconciled_exceptions
+    description: "Actionable exception queue combining QUARANTINE rows and non-MATCHED reconciliation items."
+    columns:
+      - name: exception_source
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['QUARANTINE', 'SILVER_MART']
+      - name: source_table
+        tests:
+          - not_null
+      - name: record_key
+        tests:
+          - not_null
+      - name: exception_category
+        tests:
+          - not_null
+      - name: days_open
+        tests:
+          - not_null
+
+unit_tests:
+  - name: test_late_settlement_t_plus_2
+    description: "Verifies T+2 delayed settlements resolve to LATE_SETTLEMENT with zero fee variance."
+    model: fct_payment_settlements
+    given:
+      - input: ref('stg_merchants')
+        rows:
+          - {merchant_id: 'MRC-1', merchant_name: 'Demo', mcc_code: '5411', settlement_currency: 'USD', contracted_mdr_rate: 0.0200, tax_rate_on_fee: 0.1800, settlement_cycle_days: 2, status: 'ACTIVE'}
+      - input: ref('stg_merchant_fee_history')
+        rows:
+          - {merchant_id: 'MRC-1', mdr_pct: 0.0200, settlement_tier: 'T+2_EXTENDED', valid_from: '2026-11-01 00:00:00', valid_to: null, is_current: true}
+      - input: ref('stg_orders')
+        rows:
+          - {order_id: 'ORD-LATE', merchant_id: 'MRC-1', customer_id: 'C1', payment_method: 'CARD', currency: 'USD', gross_amount: 100.00, order_status: 'SETTLED', order_timestamp: '2026-12-01 10:00:00', order_date: '2026-12-01'}
+      - input: ref('stg_gateway_captures')
+        rows:
+          - {capture_id: 'CAP-LATE', order_id: 'ORD-LATE', gateway_name: 'STRIPE', gateway_txn_id: 'GW-1', captured_amount: 100.00, gateway_fee_amount: 2.00, capture_status: 'SUCCESS', callback_received_at: '2026-12-01 10:00:05'}
+      - input: ref('stg_bank_settlements')
+        rows:
+          - {settlement_id: 'STL-LATE', order_id: 'ORD-LATE', capture_id: 'CAP-LATE', settlement_batch_id: 'B1', settlement_type: 'SETTLEMENT', gross_amount: 100.00, fee_amount: 2.00, tax_amount: 0.36, net_settled: 97.64, settlement_lag_days: 2, settlement_date: '2026-12-03', settled_at: '2026-12-03 08:00:00'}
+    expect:
+      rows:
+        - {order_id: 'ORD-LATE', expected_fee: 2.00, fee_variance: 0.00, settlement_lag_days: 2, recon_status: 'LATE_SETTLEMENT'}
+
+  - name: test_mdr_fee_variance_detected
+    description: "Verifies MDR fee overcharges produce exact fee_variance and FEE_VARIANCE status."
+    model: fct_payment_settlements
+    given:
+      - input: ref('stg_merchants')
+        rows:
+          - {merchant_id: 'MRC-1', merchant_name: 'Demo', mcc_code: '5411', settlement_currency: 'USD', contracted_mdr_rate: 0.0200, tax_rate_on_fee: 0.1800, settlement_cycle_days: 1, status: 'ACTIVE'}
+      - input: ref('stg_merchant_fee_history')
+        rows:
+          - {merchant_id: 'MRC-1', mdr_pct: 0.0200, settlement_tier: 'T+1_STANDARD', valid_from: '2026-11-01 00:00:00', valid_to: null, is_current: true}
+      - input: ref('stg_orders')
+        rows:
+          - {order_id: 'ORD-VAR', merchant_id: 'MRC-1', customer_id: 'C1', payment_method: 'CARD', currency: 'USD', gross_amount: 100.00, order_status: 'SETTLED', order_timestamp: '2026-12-01 10:00:00', order_date: '2026-12-01'}
+      - input: ref('stg_gateway_captures')
+        rows:
+          - {capture_id: 'CAP-VAR', order_id: 'ORD-VAR', gateway_name: 'STRIPE', gateway_txn_id: 'GW-2', captured_amount: 100.00, gateway_fee_amount: 2.00, capture_status: 'SUCCESS', callback_received_at: '2026-12-01 10:00:05'}
+      - input: ref('stg_bank_settlements')
+        rows:
+          - {settlement_id: 'STL-VAR', order_id: 'ORD-VAR', capture_id: 'CAP-VAR', settlement_batch_id: 'B1', settlement_type: 'SETTLEMENT', gross_amount: 100.00, fee_amount: 2.00, tax_amount: 0.36, net_settled: 93.14, settlement_lag_days: 0, settlement_date: '2026-12-01', settled_at: '2026-12-01 12:00:00'}
+    expect:
+      rows:
+        - {order_id: 'ORD-VAR', expected_fee: 2.00, fee_variance: 4.50, recon_status: 'FEE_VARIANCE'}
+
+  - name: test_post_settlement_reversal_status
+    description: "Verifies post-settlement refund/chargeback reversals emit expected_fee=0.00 and REVERSED status."
+    model: fct_payment_settlements
+    given:
+      - input: ref('stg_merchants')
+        rows:
+          - {merchant_id: 'MRC-1', merchant_name: 'Demo', mcc_code: '5411', settlement_currency: 'USD', contracted_mdr_rate: 0.0200, tax_rate_on_fee: 0.1800, settlement_cycle_days: 1, status: 'ACTIVE'}
+      - input: ref('stg_merchant_fee_history')
+        rows:
+          - {merchant_id: 'MRC-1', mdr_pct: 0.0200, settlement_tier: 'T+1_STANDARD', valid_from: '2026-11-01 00:00:00', valid_to: null, is_current: true}
+      - input: ref('stg_orders')
+        rows:
+          - {order_id: 'ORD-REV', merchant_id: 'MRC-1', customer_id: 'C1', payment_method: 'CARD', currency: 'USD', gross_amount: 100.00, order_status: 'REFUNDED', order_timestamp: '2026-12-01 10:00:00', order_date: '2026-12-01'}
+      - input: ref('stg_gateway_captures')
+        rows:
+          - {capture_id: 'CAP-REV', order_id: 'ORD-REV', gateway_name: 'STRIPE', gateway_txn_id: 'GW-3', captured_amount: 100.00, gateway_fee_amount: 2.00, capture_status: 'SUCCESS', callback_received_at: '2026-12-01 10:00:05'}
+      - input: ref('stg_bank_settlements')
+        rows:
+          - {settlement_id: 'STL-REV', order_id: 'ORD-REV', capture_id: 'CAP-REV', settlement_batch_id: 'REV-1', settlement_type: 'REFUND_REVERSAL', gross_amount: -100.00, fee_amount: 0.00, tax_amount: 0.00, net_settled: -100.00, settlement_lag_days: 1, settlement_date: '2026-12-02', settled_at: '2026-12-02 12:00:00'}
+    expect:
+      rows:
+        - {order_id: 'ORD-REV', expected_fee: 0.00, fee_variance: 0.00, recon_status: 'REVERSED'}
