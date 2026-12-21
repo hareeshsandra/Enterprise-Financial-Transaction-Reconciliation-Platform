@@ -85,7 +85,7 @@ CREATE TABLE dbo.bank_settlements (
 );
 GO
 
--- 5. Incremental CDC / watermark tracking table for ETL extraction
+-- 5. Watermark tracking table for incremental extraction
 CREATE TABLE dbo.etl_watermark (
     table_name         VARCHAR(64)   NOT NULL,
     last_watermark_ts  DATETIME2(3)  NOT NULL,

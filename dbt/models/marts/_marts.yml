@@ -151,7 +151,11 @@ models:
         data_type: bigint
       - name: unsettled_count
         data_type: bigint
-      - name: match_rate_pct
+      - name: line_match_rate_pct
+        description: "Line-level match rate: percentage of settlement/order lines classified as MATCHED or LATE_SETTLEMENT over COUNT(*)."
+        data_type: decimal(6,2)
+      - name: order_match_rate_pct
+        description: "Order-level match rate: percentage of distinct orders with at least one MATCHED or LATE_SETTLEMENT line over COUNT(DISTINCT order_id)."
         data_type: decimal(6,2)
 
   - name: mart_unreconciled_exceptions

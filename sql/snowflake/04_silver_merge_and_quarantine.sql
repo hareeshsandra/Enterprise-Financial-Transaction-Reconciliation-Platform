@@ -249,10 +249,15 @@ DECLARE
     v_run_id        VARCHAR DEFAULT UUID_STRING();
     v_started_at    TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP();
     v_orders_cnt    NUMBER DEFAULT 0;
+    v_matched_cnt   NUMBER DEFAULT 0;
     v_dups_cnt      NUMBER DEFAULT 0;
     v_mdr_disc_cnt  NUMBER DEFAULT 0;
     v_delayed_cnt   NUMBER DEFAULT 0;
     v_reversal_cnt  NUMBER DEFAULT 0;
+    v_q_merchants   NUMBER DEFAULT 0;
+    v_q_orders      NUMBER DEFAULT 0;
+    v_q_captures    NUMBER DEFAULT 0;
+    v_q_settlements NUMBER DEFAULT 0;
     v_quar_cnt      NUMBER DEFAULT 0;
     v_variance_amt  DECIMAL(18,2) DEFAULT 0.00;
 BEGIN
@@ -399,7 +404,7 @@ BEGIN
             WHEN capture_id IS NULL OR TRIM(capture_id) = '' THEN 'NULL_KEY_CAPTURE_ID'
             WHEN gross_amount IS NULL OR fee_amount IS NULL OR tax_amount IS NULL OR net_settled IS NULL THEN 'NULL_MONETARY_AMOUNT'
             WHEN settlement_type = 'SETTLEMENT' AND gross_amount <= 0 THEN 'NON_POSITIVE_SETTLEMENT_GROSS'
-            WHEN net_settled <> (gross_amount - fee_amount - tax_amount) THEN 'MDR_FEE_DISCREPANCY'
+            WHEN net_settled <> (gross_amount - fee_amount - tax_amount) THEN 'SETTLEMENT_NET_VARIANCE'
             ELSE 'MALFORMED_SETTLEMENT_ROW'
         END AS rejection_reason
     FROM PAYMENT_LEDGER_DB.SILVER.stg_raw_bank_settlements
@@ -601,6 +606,23 @@ BEGIN
 
     -- Step 4: Record batch reconciliation metrics into AUDIT.reconciliation_log
     SELECT COUNT(*) INTO :v_orders_cnt FROM PAYMENT_LEDGER_DB.SILVER.stg_raw_payment_orders;
+
+    SELECT COUNT(*) INTO :v_matched_cnt
+    FROM PAYMENT_LEDGER_DB.SILVER.fct_orders AS o
+    INNER JOIN PAYMENT_LEDGER_DB.SILVER.fct_gateway_captures AS c
+        ON o.order_id = c.order_id
+    INNER JOIN PAYMENT_LEDGER_DB.SILVER.fct_bank_settlements AS s
+        ON o.order_id = s.order_id
+       AND c.capture_id = s.capture_id
+    INNER JOIN (
+        SELECT DISTINCT order_id FROM PAYMENT_LEDGER_DB.SILVER.stg_raw_payment_orders
+        UNION
+        SELECT DISTINCT order_id FROM PAYMENT_LEDGER_DB.SILVER.stg_raw_bank_settlements
+    ) AS active_orders
+        ON o.order_id = active_orders.order_id
+    WHERE s.settlement_type = 'SETTLEMENT'
+      AND s.net_settled = (s.gross_amount - s.fee_amount - s.tax_amount);
+
     SELECT COUNT(*) INTO :v_dups_cnt
     FROM (
         SELECT gateway_txn_id
@@ -621,7 +643,23 @@ BEGIN
     FROM PAYMENT_LEDGER_DB.SILVER.stg_raw_bank_settlements
     WHERE settlement_type IN ('REFUND_REVERSAL', 'CHARGEBACK_REVERSAL');
 
-    v_quar_cnt := v_mdr_disc_cnt;
+    SELECT COUNT(*) INTO :v_q_merchants
+    FROM PAYMENT_LEDGER_DB.QUARANTINE.q_merchants
+    WHERE quarantined_at >= :v_started_at;
+
+    SELECT COUNT(*) INTO :v_q_orders
+    FROM PAYMENT_LEDGER_DB.QUARANTINE.q_payment_orders
+    WHERE quarantined_at >= :v_started_at;
+
+    SELECT COUNT(*) INTO :v_q_captures
+    FROM PAYMENT_LEDGER_DB.QUARANTINE.q_gateway_captures
+    WHERE quarantined_at >= :v_started_at;
+
+    SELECT COUNT(*) INTO :v_q_settlements
+    FROM PAYMENT_LEDGER_DB.QUARANTINE.q_bank_settlements
+    WHERE quarantined_at >= :v_started_at;
+
+    v_quar_cnt := v_q_merchants + v_q_orders + v_q_captures + v_q_settlements;
 
     INSERT INTO PAYMENT_LEDGER_DB.AUDIT.reconciliation_log (
         recon_run_id, batch_id, recon_date, total_orders_checked,
@@ -634,7 +672,7 @@ BEGIN
         COALESCE((SELECT MAX(batch_id) FROM PAYMENT_LEDGER_DB.SILVER.stg_raw_payment_orders), 'STREAM_BATCH'),
         CURRENT_DATE(),
         :v_orders_cnt,
-        :v_orders_cnt - :v_quar_cnt,
+        :v_matched_cnt,
         :v_dups_cnt,
         :v_mdr_disc_cnt,
         :v_delayed_cnt,

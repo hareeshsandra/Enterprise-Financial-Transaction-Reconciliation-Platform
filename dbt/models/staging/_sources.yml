@@ -56,4 +56,4 @@ sources:
       - name: q_gateway_captures
         description: "Quarantined gateway capture records failing key or non-negative amount checks."
       - name: q_bank_settlements
-        description: "Quarantined bank settlement records including MDR_FEE_DISCREPANCY rows."
+        description: "Quarantined bank settlement records including SETTLEMENT_NET_VARIANCE rows."

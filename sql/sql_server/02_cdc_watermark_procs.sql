@@ -1,12 +1,14 @@
 -- ============================================================================
--- Module 2: Watermarked T-SQL CDC Extraction Procedures
+-- Module 2: Watermark-Based Incremental Extraction Procedures
 -- Target Database: PaymentLedgerSource (SQL Server)
 -- Purpose:
---   Provides crash-safe, two-phase watermarked incremental CDC extraction:
+--   Provides crash-safe, two-phase watermark-based incremental extraction
+--   (application-level updated_at watermarks, not native SQL Server CDC):
 --     1. dbo.usp_BeginExtract  : Freezes upper timestamp bound without advancing
 --                                the committed watermark.
 --     2. dbo.usp_GetDelta      : Extracts rows in (last_watermark_ts, pending_watermark_ts].
---     3. dbo.usp_CommitExtract : Validates exported row count before advancing
+--     3. dbo.usp_CommitExtract : Verifies all expected tables extracted and
+--                                validates exported row count before advancing
 --                                last_watermark_ts; rolls back cleanly on mismatch.
 --     4. dbo.usp_AbortExtract  : Discards pending extraction window without
 --                                modifying committed watermarks.
@@ -27,7 +29,7 @@ BEGIN
 END;
 GO
 
--- 2. Audit log for every CDC extract batch and table window
+-- 2. Audit log for every watermark extract batch and table window
 IF OBJECT_ID('dbo.etl_extract_log', 'U') IS NULL
 BEGIN
     CREATE TABLE dbo.etl_extract_log (
@@ -88,7 +90,7 @@ BEGIN
               AND ISNULL(pending_batch_id, '') <> @batch_id
         )
         BEGIN
-            THROW 50002, 'Another CDC extract batch is already IN_PROGRESS. Commit or abort it first.', 1;
+            THROW 50002, 'Another incremental extract batch is already IN_PROGRESS. Commit or abort it first.', 1;
         END;
 
         -- Prevent re-using an already committed batch_id
@@ -172,7 +174,7 @@ BEGIN
     SET XACT_ABORT ON;
 
     IF @table_name NOT IN ('merchants', 'payment_orders', 'gateway_captures', 'bank_settlements')
-        THROW 50005, 'Unsupported @table_name for CDC extraction.', 1;
+        THROW 50005, 'Unsupported @table_name for watermark-based incremental extraction.', 1;
 
     DECLARE @window_start DATETIME2(3);
     DECLARE @window_end   DATETIME2(3);
@@ -315,8 +317,10 @@ BEGIN
     IF @expected_rows IS NULL OR @expected_rows < 0
         THROW 50009, '@expected_rows must be a non-negative integer.', 1;
 
-    DECLARE @actual_rows BIGINT = 0;
-    DECLARE @err_msg     NVARCHAR(400);
+    DECLARE @actual_rows           BIGINT = 0;
+    DECLARE @expected_table_count  INT = 0;
+    DECLARE @extracted_table_count INT = 0;
+    DECLARE @err_msg               NVARCHAR(400);
 
     BEGIN TRY
         BEGIN TRAN;
@@ -329,6 +333,32 @@ BEGIN
         )
         BEGIN
             THROW 50010, 'No IN_PROGRESS extract found for @batch_id.', 1;
+        END;
+
+        SELECT @expected_table_count = COUNT(*)
+        FROM dbo.etl_watermark;
+
+        SELECT @extracted_table_count = COUNT(DISTINCT l.table_name)
+        FROM dbo.etl_extract_log AS l
+        INNER JOIN dbo.etl_watermark AS w
+            ON w.table_name = l.table_name
+        WHERE l.batch_id         = @batch_id
+          AND l.status           = 'EXTRACTED'
+          AND w.pending_batch_id = @batch_id
+          AND w.extract_status   = 'IN_PROGRESS';
+
+        IF @extracted_table_count <> @expected_table_count
+        BEGIN
+            SET @err_msg = CONCAT(
+                N'Incomplete extraction for batch ', @batch_id,
+                N': only ', @extracted_table_count,
+                N' of ', @expected_table_count,
+                N' expected tables completed usp_GetDelta. Rolling back watermark advancement.'
+            );
+
+            ROLLBACK TRAN;
+            EXEC dbo.usp_AbortExtract @batch_id = @batch_id, @reason = @err_msg;
+            THROW 50012, @err_msg, 1;
         END;
 
         SELECT @actual_rows = SUM(ISNULL(pending_expected_rows, 0))

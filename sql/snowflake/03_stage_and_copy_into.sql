@@ -185,6 +185,26 @@ ON_ERROR = 'CONTINUE';
 -- ----------------------------------------------------------------------------
 -- 5. COPY INTO: Incremental batch_002
 -- ----------------------------------------------------------------------------
+COPY INTO PAYMENT_LEDGER_DB.RAW.raw_merchants (
+    merchant_id, merchant_name, mcc_code, settlement_currency,
+    contracted_mdr_rate, tax_rate_on_fee, settlement_cycle_days,
+    status, created_at, updated_at,
+    source_file_name, batch_id, loaded_at
+)
+FROM (
+    SELECT
+        $1, $2, $3, $4,
+        $5, $6, $7,
+        $8, $9, $10,
+        METADATA$FILENAME,
+        $batch_002,
+        CURRENT_TIMESTAMP()
+    FROM @PAYMENT_LEDGER_DB.RAW.PAYMENT_S3_STAGE
+)
+PATTERN = '.*batch_id=batch_002/merchants\\.csv'
+FILE_FORMAT = (FORMAT_NAME = 'PAYMENT_LEDGER_DB.RAW.CSV_PAYMENT_FORMAT')
+ON_ERROR = 'CONTINUE';
+
 COPY INTO PAYMENT_LEDGER_DB.RAW.raw_payment_orders (
     order_id, merchant_id, customer_id, payment_method,
     currency, gross_amount, order_status, order_timestamp,

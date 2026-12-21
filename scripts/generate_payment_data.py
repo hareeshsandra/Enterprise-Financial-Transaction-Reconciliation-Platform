@@ -8,6 +8,11 @@ Defaults to production-like scale (50,000 initial + 15,000 x 2 incremental
 = 80,000 unique orders) with deterministic seed=42, and cleans `data/raw/`
 before writing so stale artifacts never accumulate.
 
+    For `batch_02_incremental`, applies a realistic contracted MDR fee-tier update
+    for `MRC-1001` (`0.0210` -> `0.0240`, effective `2026-12-05 00:00:00.000`)
+    and writes `merchants.csv` so SCD Type 2 closes the historical row, opens
+    the new row, and keeps historical orders on the old 2.10% rate.
+
 Explicitly injects 4 realistic financial reconciliation edge cases at
 proportional rates:
   1. Duplicate gateway capture callbacks (~6% of successful captures)
@@ -296,6 +301,20 @@ def generate_all_batches(
 
         window_seconds = int((batch.end_ts - batch.start_ts).total_seconds())
 
+        # 0) Emit an SCD Type 2 merchant fee-tier update in batch_02_incremental (MRC-1001: 2.10% -> 2.40%)
+        batch_merchants: List[Dict[str, str]] = []
+        if b_idx == 2:
+            updated_merchant = dict(merchants[0])
+            updated_merchant["contracted_mdr_rate"] = "0.0240"
+            updated_merchant["updated_at"] = fmt_ts(batch.start_ts)
+            merchants[0] = updated_merchant
+            batch_merchants.append(updated_merchant)
+            merchant_rates["MRC-1001"] = (
+                updated_merchant["settlement_currency"],
+                Decimal("0.0240"),
+                Decimal(updated_merchant["tax_rate_on_fee"]),
+            )
+
         # 1) Materialize deferred settlements whose settled_at falls within this batch window
         remaining_deferred: List[Tuple[datetime, Dict[str, str], bool]] = []
         for settled_at, stl_row, is_mdr_disc in deferred_settlements:
@@ -558,12 +577,13 @@ def generate_all_batches(
 
         # 4) Build watermark rows and flush batch CSVs
         watermark_ts = fmt_ts(batch.end_ts)
+        exported_merchants_count = len(merchants) if b_idx == 0 else len(batch_merchants)
         watermark_rows = [
             {
                 "table_name": "merchants",
                 "last_watermark_ts": watermark_ts,
                 "last_batch_id": batch.batch_id,
-                "rows_processed": str(len(merchants) if b_idx == 0 else 0),
+                "rows_processed": str(exported_merchants_count),
                 "updated_at": watermark_ts,
             },
             {
@@ -592,6 +612,8 @@ def generate_all_batches(
         batch_dir = output_dir / batch.folder_name
         if b_idx == 0:
             write_csv(batch_dir / "merchants.csv", MERCHANT_COLUMNS, merchants)
+        elif batch_merchants:
+            write_csv(batch_dir / "merchants.csv", MERCHANT_COLUMNS, batch_merchants)
         write_csv(batch_dir / "payment_orders.csv", ORDER_COLUMNS, batch_orders)
         write_csv(batch_dir / "gateway_captures.csv", CAPTURE_COLUMNS, batch_captures)
         write_csv(batch_dir / "bank_settlements.csv", SETTLEMENT_COLUMNS, batch_settlements)
@@ -600,7 +622,7 @@ def generate_all_batches(
         batch_stats.append(
             {
                 "batch": batch.folder_name,
-                "merchants": len(merchants) if b_idx == 0 else 0,
+                "merchants": exported_merchants_count,
                 "payment_orders": len(batch_orders),
                 "gateway_captures": len(batch_captures),
                 "bank_settlements": len(batch_settlements),

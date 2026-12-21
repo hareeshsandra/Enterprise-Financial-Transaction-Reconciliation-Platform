@@ -118,7 +118,7 @@ jobs:
                       CAST(s.gross_amount - s.fee_amount - s.tax_amount AS DECIMAL(18,2)),
                       CAST(s.net_settled - (s.gross_amount - s.fee_amount - s.tax_amount) AS DECIMAL(18,2)),
                       s.settlement_lag_days, s.settlement_date, s.settled_at, s.created_at, s.updated_at,
-                      NULL, s.batch_id, 'MDR_FEE_DISCREPANCY'
+                      NULL, s.batch_id, 'SETTLEMENT_NET_VARIANCE'
                   FROM silver.stg_raw_bank_settlements s
                   WHERE s.net_settled <> (s.gross_amount - s.fee_amount - s.tax_amount)
                     AND NOT EXISTS (

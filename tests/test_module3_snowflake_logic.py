@@ -330,7 +330,7 @@ class DuckDBSilverELTRunner:
                     WHEN s.capture_id IS NULL OR TRIM(s.capture_id) = '' THEN 'NULL_KEY_CAPTURE_ID'
                     WHEN s.gross_amount IS NULL OR s.fee_amount IS NULL OR s.tax_amount IS NULL OR s.net_settled IS NULL THEN 'NULL_MONETARY_AMOUNT'
                     WHEN s.settlement_type = 'SETTLEMENT' AND s.gross_amount <= 0 THEN 'NON_POSITIVE_SETTLEMENT_GROSS'
-                    WHEN s.net_settled <> (s.gross_amount - s.fee_amount - s.tax_amount) THEN 'MDR_FEE_DISCREPANCY'
+                    WHEN s.net_settled <> (s.gross_amount - s.fee_amount - s.tax_amount) THEN 'SETTLEMENT_NET_VARIANCE'
                     ELSE 'MALFORMED_SETTLEMENT_ROW'
                 END
             FROM silver.stg_raw_bank_settlements s
@@ -569,27 +569,63 @@ class TestModule3SnowflakeLogic(unittest.TestCase):
                 (SELECT COUNT(*) FROM silver.fct_orders),
                 (SELECT COUNT(*) FROM silver.fct_gateway_captures),
                 (SELECT COUNT(*) FROM silver.fct_bank_settlements),
-                (SELECT COUNT(*) FROM quarantine.q_bank_settlements WHERE rejection_reason = 'MDR_FEE_DISCREPANCY'),
+                (SELECT COUNT(*) FROM quarantine.q_bank_settlements WHERE rejection_reason = 'SETTLEMENT_NET_VARIANCE'),
                 (SELECT COUNT(*) FROM silver.fct_bank_settlements WHERE settlement_type IN ('REFUND_REVERSAL', 'CHARGEBACK_REVERSAL')),
                 (SELECT COUNT(*) FROM silver.fct_orders WHERE order_status IN ('REFUNDED', 'CHARGEBACK')),
                 (SELECT COUNT(*) FROM silver.merchant_fee_history WHERE is_current = TRUE),
+                (SELECT COUNT(*) FROM silver.merchant_fee_history),
                 (SELECT COUNT(*) FROM silver.fct_bank_settlements WHERE settlement_type = 'SETTLEMENT' AND settlement_lag_days IN (1, 2))
             """
         ).fetchone()
 
-        merchants_cnt, orders_cnt, captures_cnt, settlements_cnt, mdr_quar_cnt, rev_stl_cnt, rev_ord_cnt, scd2_cur_cnt, delayed_valid_cnt = counts
+        merchants_cnt, orders_cnt, captures_cnt, settlements_cnt, mdr_quar_cnt, rev_stl_cnt, rev_ord_cnt, scd2_cur_cnt, scd2_total_cnt, delayed_valid_cnt = counts
 
         self.assertEqual(merchants_cnt, 40)
         self.assertEqual(orders_cnt, 80_000)
         # 84,800 raw captures - 4,800 duplicate gateway_txn_id callbacks = 80,000 deduplicated captures
         self.assertEqual(captures_cnt, 80_000)
-        # 68,001 raw settlements - 3,973 MDR discrepancy rows quarantined = 64,028 valid settlements
+        # 68,001 raw settlements - 3,973 settlement net variance rows quarantined = 64,028 valid settlements
         self.assertEqual(mdr_quar_cnt, 3_973)
         self.assertEqual(settlements_cnt, 68_001 - 3_973)
         self.assertEqual(rev_stl_cnt, 1_600)
         self.assertEqual(rev_ord_cnt, 1_600)
         self.assertEqual(scd2_cur_cnt, 40)
+        # MRC-1001 fee rate change in batch_002 produces 40 current + 1 expired = 41 SCD2 rows
+        self.assertEqual(scd2_total_cnt, 41)
         self.assertGreater(delayed_valid_cnt, 0)
+
+        # Verify MRC-1001 SCD2 history and point-in-time join preserves historical 2.10% vs new 2.40%
+        mrc1001_hist = runner.conn.execute(
+            """
+            SELECT mdr_pct, CAST(valid_to AS VARCHAR), is_current
+            FROM silver.merchant_fee_history
+            WHERE merchant_id = 'MRC-1001'
+            ORDER BY valid_from ASC
+            """
+        ).fetchall()
+        self.assertEqual(len(mrc1001_hist), 2)
+        self.assertEqual(float(mrc1001_hist[0][0]), 0.021)
+        self.assertEqual(mrc1001_hist[0][1], "2026-12-05 00:00:00")
+        self.assertFalse(mrc1001_hist[0][2])
+        self.assertEqual(float(mrc1001_hist[1][0]), 0.024)
+        self.assertIsNone(mrc1001_hist[1][1])
+        self.assertTrue(mrc1001_hist[1][2])
+
+        pit_rates = runner.conn.execute(
+            """
+            SELECT
+                COUNT(CASE WHEN o.order_timestamp < TIMESTAMP '2026-12-05 00:00:00' AND mfh.mdr_pct = 0.0210 THEN 1 END),
+                COUNT(CASE WHEN o.order_timestamp >= TIMESTAMP '2026-12-05 00:00:00' AND mfh.mdr_pct = 0.0240 THEN 1 END)
+            FROM silver.fct_orders AS o
+            INNER JOIN silver.merchant_fee_history AS mfh
+                ON o.merchant_id = mfh.merchant_id
+               AND o.order_timestamp >= mfh.valid_from
+               AND (mfh.valid_to IS NULL OR o.order_timestamp < mfh.valid_to)
+            WHERE o.merchant_id = 'MRC-1001'
+            """
+        ).fetchone()
+        self.assertGreater(pit_rates[0], 0)
+        self.assertGreater(pit_rates[1], 0)
 
         # Verify earliest valid capture was kept for duplicate gateway_txn_id callbacks
         dup_check = runner.conn.execute(
@@ -616,7 +652,7 @@ class TestModule3SnowflakeLogic(unittest.TestCase):
                 (SELECT COUNT(*) FROM silver.merchant_fee_history)
             """
         ).fetchone()
-        self.assertEqual(rerun_counts, (40, 80_000, 80_000, 64_028, 3_973, 40))
+        self.assertEqual(rerun_counts, (40, 80_000, 80_000, 64_028, 3_973, 41))
 
     def test_malformed_rows_quarantine_and_scd2_fee_tier_change(self) -> None:
         runner = DuckDBSilverELTRunner()

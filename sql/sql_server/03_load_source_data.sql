@@ -178,56 +178,14 @@ CREATE TABLE #stg_bank_settlements (
     updated_at          DATETIME2(3)   NOT NULL
 );
 
--- ----------------------------------------------------------------------------
--- 4. Load INITIAL batch via BULK INSERT -> staging -> MERGE (parent to child)
+-- 4. Load batches (initial -> batch_001 -> batch_002) via BULK INSERT -> MERGE
 -- ----------------------------------------------------------------------------
 DECLARE @sql       NVARCHAR(MAX);
 DECLARE @csv_path  NVARCHAR(600);
 
--- 4a. Merchants (initial)
-SET @csv_path = @dir_initial + N'\merchants.csv';
-EXEC master.dbo.xp_fileexist @csv_path, @exists OUTPUT;
-IF @exists = 1
-BEGIN
-    TRUNCATE TABLE #stg_merchants;
-    SET @sql = N'BULK INSERT #stg_merchants FROM N''' + REPLACE(@csv_path, N'''', N'''''') + N''' WITH (FORMAT = ''CSV'', FIRSTROW = 2, TABLOCK);';
-    EXEC sys.sp_executesql @sql;
-
-    ;WITH dedup_merchants AS (
-        SELECT *,
-               ROW_NUMBER() OVER (PARTITION BY merchant_id ORDER BY updated_at DESC) AS rn
-        FROM #stg_merchants
-    )
-    MERGE dbo.merchants AS tgt
-    USING (SELECT * FROM dedup_merchants WHERE rn = 1) AS src
-    ON tgt.merchant_id = src.merchant_id
-    WHEN MATCHED AND src.updated_at >= tgt.updated_at THEN
-        UPDATE SET
-            tgt.merchant_name         = src.merchant_name,
-            tgt.mcc_code              = src.mcc_code,
-            tgt.settlement_currency   = src.settlement_currency,
-            tgt.contracted_mdr_rate   = src.contracted_mdr_rate,
-            tgt.tax_rate_on_fee       = src.tax_rate_on_fee,
-            tgt.settlement_cycle_days = src.settlement_cycle_days,
-            tgt.status                = src.status,
-            tgt.updated_at            = src.updated_at
-    WHEN NOT MATCHED BY TARGET THEN
-        INSERT (
-            merchant_id, merchant_name, mcc_code, settlement_currency,
-            contracted_mdr_rate, tax_rate_on_fee, settlement_cycle_days,
-            status, created_at, updated_at
-        )
-        VALUES (
-            src.merchant_id, src.merchant_name, src.mcc_code, src.settlement_currency,
-            src.contracted_mdr_rate, src.tax_rate_on_fee, src.settlement_cycle_days,
-            src.status, src.created_at, src.updated_at
-        );
-END;
-
--- Helper loop across initial -> batch_001 -> batch_002 for orders, captures, settlements
 DECLARE @batches TABLE (
-    seq_no     INT          NOT NULL PRIMARY KEY,
-    batch_name VARCHAR(32)  NOT NULL,
+    seq_no     INT           NOT NULL PRIMARY KEY,
+    batch_name VARCHAR(32)   NOT NULL,
     batch_dir  NVARCHAR(500) NOT NULL
 );
 INSERT INTO @batches (seq_no, batch_name, batch_dir)
@@ -250,7 +208,47 @@ BEGIN
 
     BEGIN TRAN;
 
-        -- 1) payment_orders (keep latest CDC snapshot per order_id within the CSV)
+        -- 0) merchants (initial load and incremental SCD2 updates if merchants.csv exists)
+        SET @csv_path = @b_dir + N'\merchants.csv';
+        EXEC master.dbo.xp_fileexist @csv_path, @exists OUTPUT;
+        IF @exists = 1
+        BEGIN
+            TRUNCATE TABLE #stg_merchants;
+            SET @sql = N'BULK INSERT #stg_merchants FROM N''' + REPLACE(@csv_path, N'''', N'''''') + N''' WITH (FORMAT = ''CSV'', FIRSTROW = 2, TABLOCK);';
+            EXEC sys.sp_executesql @sql;
+
+            ;WITH dedup_merchants AS (
+                SELECT *,
+                       ROW_NUMBER() OVER (PARTITION BY merchant_id ORDER BY updated_at DESC) AS rn
+                FROM #stg_merchants
+            )
+            MERGE dbo.merchants AS tgt
+            USING (SELECT * FROM dedup_merchants WHERE rn = 1) AS src
+            ON tgt.merchant_id = src.merchant_id
+            WHEN MATCHED AND src.updated_at >= tgt.updated_at THEN
+                UPDATE SET
+                    tgt.merchant_name         = src.merchant_name,
+                    tgt.mcc_code              = src.mcc_code,
+                    tgt.settlement_currency   = src.settlement_currency,
+                    tgt.contracted_mdr_rate   = src.contracted_mdr_rate,
+                    tgt.tax_rate_on_fee       = src.tax_rate_on_fee,
+                    tgt.settlement_cycle_days = src.settlement_cycle_days,
+                    tgt.status                = src.status,
+                    tgt.updated_at            = src.updated_at
+            WHEN NOT MATCHED BY TARGET THEN
+                INSERT (
+                    merchant_id, merchant_name, mcc_code, settlement_currency,
+                    contracted_mdr_rate, tax_rate_on_fee, settlement_cycle_days,
+                    status, created_at, updated_at
+                )
+                VALUES (
+                    src.merchant_id, src.merchant_name, src.mcc_code, src.settlement_currency,
+                    src.contracted_mdr_rate, src.tax_rate_on_fee, src.settlement_cycle_days,
+                    src.status, src.created_at, src.updated_at
+                );
+        END;
+
+        -- 1) payment_orders (keep latest snapshot per order_id within the CSV)
         TRUNCATE TABLE #stg_payment_orders;
         SET @csv_path = @b_dir + N'\payment_orders.csv';
         SET @sql = N'BULK INSERT #stg_payment_orders FROM N''' + REPLACE(@csv_path, N'''', N'''''') + N''' WITH (FORMAT = ''CSV'', FIRSTROW = 2, TABLOCK);';

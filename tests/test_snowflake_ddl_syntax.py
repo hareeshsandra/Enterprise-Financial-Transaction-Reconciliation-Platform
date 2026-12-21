@@ -192,7 +192,9 @@ class TestSnowflakeDDLSyntax(unittest.TestCase):
             },
         )
         self.assertIn("AUDIT.SP_RUN_SILVER_ELT()", sql_text)
-        self.assertIn("MDR_FEE_DISCREPANCY", sql_text)
+        self.assertIn("SETTLEMENT_NET_VARIANCE", sql_text)
+        self.assertIn("v_matched_cnt", sql_text)
+        self.assertIn("v_q_merchants + v_q_orders + v_q_captures + v_q_settlements", sql_text)
         for stream_name in EXPECTED_STREAMS:
             self.assertIn(stream_name, sql_text)
 

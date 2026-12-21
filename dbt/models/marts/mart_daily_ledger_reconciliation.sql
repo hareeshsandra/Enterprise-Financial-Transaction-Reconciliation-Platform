@@ -43,7 +43,14 @@ SELECT
             / NULLIF(COUNT(*), 0),
             2
         ) AS DECIMAL(6,2)
-    ) AS match_rate_pct
+    ) AS line_match_rate_pct,
+    CAST(
+        ROUND(
+            (COUNT(DISTINCT CASE WHEN recon_status IN ('MATCHED', 'LATE_SETTLEMENT') THEN order_id END) * 100.0)
+            / NULLIF(COUNT(DISTINCT order_id), 0),
+            2
+        ) AS DECIMAL(6,2)
+    ) AS order_match_rate_pct
 FROM base
 GROUP BY
     recon_date,

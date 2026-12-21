@@ -1,8 +1,9 @@
 """
 Module 2 Offline Verification Tests:
-  1. Two-phase CDC watermark commit / abort / row-mismatch rollback safety
+  1. Two-phase watermark commit / abort / missing-table & row-mismatch rollback safety
   2. T-SQL procedure contract presence in `sql/sql_server/02_cdc_watermark_procs.sql`
   3. SHA-256 manifest generation, --dry-run execution, and S3 ETag/size verification
+  4. Live SQL Server -> S3 extractor workflow (`extract_sqlserver_to_s3.py`) with mocks
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import export_and_upload_s3 as s3_mod  # noqa: E402
+import extract_sqlserver_to_s3 as sql_s3_mod  # noqa: E402
 
 
 class LocalWatermarkHarness:
@@ -54,6 +56,10 @@ class LocalWatermarkHarness:
                 error_message VARCHAR,
                 PRIMARY KEY (batch_id, table_name)
             );
+            CREATE TABLE merchants (
+                merchant_id VARCHAR PRIMARY KEY,
+                updated_at TIMESTAMP NOT NULL
+            );
             CREATE TABLE payment_orders (
                 order_id VARCHAR PRIMARY KEY,
                 gross_amount DECIMAL(18,2) NOT NULL,
@@ -64,6 +70,7 @@ class LocalWatermarkHarness:
         self.conn.execute(
             """
             INSERT INTO etl_watermark VALUES
+                ('merchants', TIMESTAMP '1900-01-01 00:00:00', 'INIT_SEED', 0, NULL, NULL, NULL, 'IDLE'),
                 ('payment_orders', TIMESTAMP '1900-01-01 00:00:00', 'INIT_SEED', 0, NULL, NULL, NULL, 'IDLE');
             """
         )
@@ -113,15 +120,26 @@ class LocalWatermarkHarness:
         if not row or row[1] is None:
             raise RuntimeError("No IN_PROGRESS extract window found.")
 
-        rows = self.conn.execute(
-            f"""
-            SELECT order_id, gross_amount, updated_at
-            FROM {table_name}
-            WHERE updated_at > ? AND updated_at <= ?
-            ORDER BY updated_at ASC, order_id ASC
-            """,
-            [row[0], row[1]],
-        ).fetchall()
+        if table_name == "merchants":
+            rows = self.conn.execute(
+                """
+                SELECT merchant_id, updated_at
+                FROM merchants
+                WHERE updated_at > ? AND updated_at <= ?
+                ORDER BY updated_at ASC, merchant_id ASC
+                """,
+                [row[0], row[1]],
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                f"""
+                SELECT order_id, gross_amount, updated_at
+                FROM {table_name}
+                WHERE updated_at > ? AND updated_at <= ?
+                ORDER BY updated_at ASC, order_id ASC
+                """,
+                [row[0], row[1]],
+            ).fetchall()
 
         self.conn.execute(
             "UPDATE etl_watermark SET pending_expected_rows = ? WHERE table_name = ? AND pending_batch_id = ?",
@@ -165,6 +183,24 @@ class LocalWatermarkHarness:
         ).fetchone()
         if not row or row[0] is None:
             raise RuntimeError("No IN_PROGRESS extract found.")
+
+        expected_tables = int(self.conn.execute("SELECT COUNT(*) FROM etl_watermark").fetchone()[0])
+        extracted_tables = int(
+            self.conn.execute(
+                """
+                SELECT COUNT(DISTINCT table_name)
+                FROM etl_extract_log
+                WHERE batch_id = ? AND status = 'EXTRACTED'
+                """,
+                [batch_id],
+            ).fetchone()[0]
+        )
+        if extracted_tables != expected_tables:
+            self.abort_extract(
+                batch_id,
+                f"Incomplete extraction: {extracted_tables}/{expected_tables} tables extracted.",
+            )
+            raise RuntimeError(f"Incomplete extraction: {extracted_tables}/{expected_tables} tables extracted.")
 
         actual_rows = int(row[0])
         if actual_rows != expected_rows:
@@ -266,12 +302,25 @@ class TestModule2CDCAndManifest(unittest.TestCase):
         delta = wm.get_delta("payment_orders", "BATCH_001")
         self.assertEqual([r[0] for r in delta], ["ORD-1", "ORD-2"])
 
+        # 3b. Missing-table commit safety: committing before all expected tables extracted aborts cleanly
+        with self.assertRaises(RuntimeError):
+            wm.commit_extract("BATCH_001", expected_rows=2)
+
+        state_after_incomplete = wm.conn.execute(
+            "SELECT CAST(last_watermark_ts AS VARCHAR), extract_status FROM etl_watermark WHERE table_name = 'payment_orders'"
+        ).fetchone()
+        self.assertEqual(state_after_incomplete[0], "1900-01-01 00:00:00")
+        self.assertEqual(state_after_incomplete[1], "IDLE")
+
         # 4. Row count mismatch rolls back and leaves last_watermark_ts untouched
+        wm.begin_extract("BATCH_001_MISMATCH", "2026-12-01 23:59:59")
+        wm.get_delta("merchants", "BATCH_001_MISMATCH")
+        wm.get_delta("payment_orders", "BATCH_001_MISMATCH")
         with self.assertRaises(ValueError):
-            wm.commit_extract("BATCH_001", expected_rows=99)
+            wm.commit_extract("BATCH_001_MISMATCH", expected_rows=99)
 
         state_after_mismatch = wm.conn.execute(
-            "SELECT CAST(last_watermark_ts AS VARCHAR), pending_watermark_ts, extract_status FROM etl_watermark"
+            "SELECT CAST(last_watermark_ts AS VARCHAR), pending_watermark_ts, extract_status FROM etl_watermark WHERE table_name = 'payment_orders'"
         ).fetchone()
         self.assertEqual(state_after_mismatch[0], "1900-01-01 00:00:00")
         self.assertIsNone(state_after_mismatch[1])
@@ -279,20 +328,22 @@ class TestModule2CDCAndManifest(unittest.TestCase):
 
         # 5. Explicit AbortExtract leaves watermark unchanged
         wm.begin_extract("BATCH_001_RETRY", "2026-12-01 23:59:59")
+        wm.get_delta("merchants", "BATCH_001_RETRY")
         wm.get_delta("payment_orders", "BATCH_001_RETRY")
         wm.abort_extract("BATCH_001_RETRY", "Simulated S3 upload failure")
         state_after_abort = wm.conn.execute(
-            "SELECT CAST(last_watermark_ts AS VARCHAR), extract_status FROM etl_watermark"
+            "SELECT CAST(last_watermark_ts AS VARCHAR), extract_status FROM etl_watermark WHERE table_name = 'payment_orders'"
         ).fetchone()
         self.assertEqual(state_after_abort[0], "1900-01-01 00:00:00")
         self.assertEqual(state_after_abort[1], "IDLE")
 
-        # 6. Matching expected_rows commits and advances last_watermark_ts
+        # 6. Matching expected_rows after all tables extracted commits and advances last_watermark_ts
         wm.begin_extract("BATCH_001_FINAL", "2026-12-01 23:59:59")
+        wm.get_delta("merchants", "BATCH_001_FINAL")
         wm.get_delta("payment_orders", "BATCH_001_FINAL")
         wm.commit_extract("BATCH_001_FINAL", expected_rows=2)
         committed_state = wm.conn.execute(
-            "SELECT CAST(last_watermark_ts AS VARCHAR), last_batch_id, rows_processed, extract_status FROM etl_watermark"
+            "SELECT CAST(last_watermark_ts AS VARCHAR), last_batch_id, rows_processed, extract_status FROM etl_watermark WHERE table_name = 'payment_orders'"
         ).fetchone()
         self.assertEqual(committed_state[0], "2026-12-01 23:59:59")
         self.assertEqual(committed_state[1], "BATCH_001_FINAL")
@@ -301,6 +352,7 @@ class TestModule2CDCAndManifest(unittest.TestCase):
 
         # 7. Next extract picks up only ORD-3
         wm.begin_extract("BATCH_002", "2026-12-02 23:59:59")
+        wm.get_delta("merchants", "BATCH_002")
         next_delta = wm.get_delta("payment_orders", "BATCH_002")
         self.assertEqual([r[0] for r in next_delta], ["ORD-3"])
 
@@ -384,6 +436,81 @@ class TestModule2CDCAndManifest(unittest.TestCase):
             fake_s3.objects[(target["s3_bucket"], target["s3_key"])]["ETag"] = '"deadbeef"'
             errors = s3_mod.verify_s3_against_manifest(manifest, fake_s3)
             self.assertEqual(len(errors), 2)
+
+    def test_extract_sqlserver_to_s3_commit_and_abort_paths(self) -> None:
+        class FakeCursor:
+            def __init__(self, fail_table: str | None = None) -> None:
+                self.calls: List[tuple] = []
+                self.description: Any = None
+                self._rows: List[tuple] = []
+                self.fail_table = fail_table
+
+            def execute(self, sql: str, *params: Any) -> None:
+                self.calls.append((sql, params))
+                if "usp_GetDelta" in sql:
+                    tbl = params[0]
+                    if tbl == self.fail_table:
+                        raise RuntimeError("Simulated SQL Server read failure")
+                    self.description = [(f"{tbl}_id",), ("amount",)]
+                    self._rows = [(f"{tbl}-1", "10.00")]
+                else:
+                    self.description = None
+                    self._rows = []
+
+            def fetchall(self) -> List[tuple]:
+                return self._rows
+
+            def nextset(self) -> bool:
+                return False
+
+        class FakeConn:
+            def __init__(self, cursor: FakeCursor) -> None:
+                self._cursor = cursor
+                self.committed = 0
+                self.rolled_back = 0
+
+            def cursor(self) -> FakeCursor:
+                return self._cursor
+
+            def commit(self) -> None:
+                self.committed += 1
+
+            def rollback(self) -> None:
+                self.rolled_back += 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            ok_cursor = FakeCursor()
+            ok_conn = FakeConn(ok_cursor)
+            manifest = sql_s3_mod.extract_and_upload(
+                conn=ok_conn,
+                batch_id="batch_live_01",
+                output_dir=out_dir,
+                bucket="test-bucket",
+                partition_date="2026-12-06",
+                dry_run=True,
+            )
+            self.assertEqual(manifest["total_files"], 4)
+            self.assertEqual(manifest["total_rows"], 4)
+            self.assertTrue((out_dir / "batch_live_01" / "manifest.json").is_file())
+            self.assertIn("usp_CommitExtract", ok_cursor.calls[-1][0])
+            self.assertEqual(ok_cursor.calls[-1][1], ("batch_live_01", 4))
+
+            # Failure path aborts watermark without calling usp_CommitExtract
+            bad_cursor = FakeCursor(fail_table="gateway_captures")
+            bad_conn = FakeConn(bad_cursor)
+            with self.assertRaises(RuntimeError):
+                sql_s3_mod.extract_and_upload(
+                    conn=bad_conn,
+                    batch_id="batch_live_fail",
+                    output_dir=out_dir,
+                    bucket="test-bucket",
+                    partition_date="2026-12-06",
+                    dry_run=True,
+                )
+            sql_history = [c[0] for c in bad_cursor.calls]
+            self.assertTrue(any("usp_AbortExtract" in s for s in sql_history))
+            self.assertFalse(any("usp_CommitExtract" in s for s in sql_history))
 
 
 if __name__ == "__main__":
