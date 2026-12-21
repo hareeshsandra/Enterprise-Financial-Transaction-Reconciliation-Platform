@@ -24,6 +24,7 @@ SQL_FILES = (
     "04_silver_merge_and_quarantine.sql",
     "05_scd_type2_merchants.sql",
     "06_streams_and_tasks_dag.sql",
+    "07_rbac_and_masking.sql",
 )
 
 EXPECTED_RAW_TABLES = {
@@ -281,6 +282,26 @@ class TestSnowflakeDDLSyntax(unittest.TestCase):
             resumed_tasks,
             ["AUDIT.TASK_UPDATE_MERCHANT_SCD2", "AUDIT.TASK_RUN_SILVER_ELT"],
         )
+
+    def test_07_rbac_and_dynamic_masking(self) -> None:
+        rbac_sql, rbac_stmts = parse_snowflake_file("07_rbac_and_masking.sql")
+        self.assertGreaterEqual(len(rbac_stmts), 10)
+
+        # 1. Read-only role scoped to GOLD only (never RAW or QUARANTINE)
+        self.assertIn("CREATE ROLE IF NOT EXISTS PAYMENT_ANALYST_RO", rbac_sql)
+        self.assertIn("ON SCHEMA PAYMENT_LEDGER_DB.GOLD TO ROLE PAYMENT_ANALYST_RO", rbac_sql)
+        self.assertNotIn("RAW TO ROLE PAYMENT_ANALYST_RO", rbac_sql)
+        self.assertNotIn("QUARANTINE TO ROLE PAYMENT_ANALYST_RO", rbac_sql)
+
+        # 2. Dynamic masking policy allows full access to engineer & admin, masks others
+        self.assertIn("CREATE OR REPLACE MASKING POLICY PAYMENT_LEDGER_DB.AUDIT.MASK_ACCOUNT_TOKEN", rbac_sql)
+        self.assertIn("CURRENT_ROLE() IN ('ACCOUNTADMIN', 'PAYMENT_RECON_ENGINEER')", rbac_sql)
+        self.assertIn("'****' || RIGHT(val, 4)", rbac_sql)
+
+        # 3. Masking policy attached to actual SILVER and GOLD identifier/token columns
+        self.assertIn("ALTER TABLE PAYMENT_LEDGER_DB.SILVER.fct_orders\n    MODIFY COLUMN customer_id", rbac_sql)
+        self.assertIn("ALTER TABLE PAYMENT_LEDGER_DB.SILVER.fct_gateway_captures\n    MODIFY COLUMN gateway_txn_id", rbac_sql)
+        self.assertIn("ALTER TABLE PAYMENT_LEDGER_DB.GOLD.fct_payment_settlements\n    MODIFY COLUMN gateway_txn_id", rbac_sql)
 
 
 if __name__ == "__main__":
