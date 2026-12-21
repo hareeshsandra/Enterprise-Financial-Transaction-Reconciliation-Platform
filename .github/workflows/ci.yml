@@ -1,0 +1,221 @@
+name: Payment Ledger CI
+
+on:
+  push:
+    branches:
+      - Main
+  pull_request:
+    branches:
+      - Main
+
+jobs:
+  offline-warehouse-and-dbt-checks:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CI dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install sqlglot duckdb dbt-duckdb
+
+      - name: Generate synthetic payment batches (seed=42)
+        run: python scripts/generate_payment_data.py
+
+      - name: Verify S3 manifest dry-run and Module 2 CDC tests
+        run: |
+          python scripts/export_and_upload_s3.py --dry-run --verify
+          python -m unittest -v tests/test_module2_cdc_and_manifest.py
+
+      - name: Run Snowflake DDL syntax and DuckDB ELT logic tests
+        run: python -m unittest -v tests/test_snowflake_ddl_syntax.py tests/test_module3_snowflake_logic.py
+
+      - name: Seed local DuckDB warehouse for dbt
+        run: |
+          python - << 'EOF'
+          from pathlib import Path
+          import duckdb
+          from tests.test_module3_snowflake_logic import DuckDBSilverELTRunner, resolve_batch_folders, RAW_DIR
+
+          db_path = Path("dbt/local_ledger.duckdb")
+          if db_path.exists():
+              db_path.unlink()
+
+          runner = DuckDBSilverELTRunner.__new__(DuckDBSilverELTRunner)
+          runner.conn = duckdb.connect(str(db_path))
+          runner._init_schemas_and_tables()
+          runner.conn.execute(
+              """
+              DROP TABLE quarantine.q_merchants;
+              DROP TABLE quarantine.q_payment_orders;
+              DROP TABLE quarantine.q_gateway_captures;
+              DROP TABLE quarantine.q_bank_settlements;
+
+              CREATE TABLE quarantine.q_merchants (
+                  merchant_id VARCHAR, merchant_name VARCHAR, mcc_code VARCHAR,
+                  settlement_currency VARCHAR, contracted_mdr_rate DECIMAL(6,4),
+                  tax_rate_on_fee DECIMAL(6,4), settlement_cycle_days INTEGER,
+                  status VARCHAR, created_at TIMESTAMP, updated_at TIMESTAMP,
+                  source_file_name VARCHAR, batch_id VARCHAR,
+                  rejection_reason VARCHAR NOT NULL,
+                  quarantined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+              );
+              CREATE TABLE quarantine.q_payment_orders (
+                  order_id VARCHAR, merchant_id VARCHAR, customer_id VARCHAR,
+                  payment_method VARCHAR, currency VARCHAR, gross_amount DECIMAL(18,2),
+                  order_status VARCHAR, order_timestamp TIMESTAMP,
+                  created_at TIMESTAMP, updated_at TIMESTAMP,
+                  source_file_name VARCHAR, batch_id VARCHAR,
+                  rejection_reason VARCHAR NOT NULL,
+                  quarantined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+              );
+              CREATE TABLE quarantine.q_gateway_captures (
+                  capture_id VARCHAR, order_id VARCHAR, gateway_name VARCHAR,
+                  gateway_txn_id VARCHAR, captured_amount DECIMAL(18,2),
+                  gateway_fee_amount DECIMAL(18,2), capture_status VARCHAR,
+                  is_duplicate_callback BOOLEAN, callback_received_at TIMESTAMP,
+                  created_at TIMESTAMP, updated_at TIMESTAMP,
+                  source_file_name VARCHAR, batch_id VARCHAR,
+                  rejection_reason VARCHAR NOT NULL,
+                  quarantined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+              );
+              CREATE TABLE quarantine.q_bank_settlements (
+                  settlement_id VARCHAR, order_id VARCHAR, capture_id VARCHAR,
+                  settlement_batch_id VARCHAR, settlement_type VARCHAR,
+                  gross_amount DECIMAL(18,2), fee_amount DECIMAL(18,2),
+                  tax_amount DECIMAL(18,2), net_settled DECIMAL(18,2),
+                  expected_net DECIMAL(18,2), variance_amount DECIMAL(18,2),
+                  settlement_lag_days INTEGER, settlement_date DATE,
+                  settled_at TIMESTAMP, created_at TIMESTAMP, updated_at TIMESTAMP,
+                  source_file_name VARCHAR, batch_id VARCHAR,
+                  rejection_reason VARCHAR NOT NULL,
+                  quarantined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+              );
+              """
+          )
+
+          batch_dirs = resolve_batch_folders(RAW_DIR)
+          for batch_id in ("initial", "batch_001", "batch_002"):
+              runner.stage_batch_csvs(batch_id, batch_dirs[batch_id])
+              runner.conn.execute(
+                  """
+                  INSERT INTO quarantine.q_bank_settlements (
+                      settlement_id, order_id, capture_id, settlement_batch_id, settlement_type,
+                      gross_amount, fee_amount, tax_amount, net_settled, expected_net, variance_amount,
+                      settlement_lag_days, settlement_date, settled_at, created_at, updated_at,
+                      source_file_name, batch_id, rejection_reason
+                  )
+                  SELECT
+                      s.settlement_id, s.order_id, s.capture_id, s.settlement_batch_id, s.settlement_type,
+                      s.gross_amount, s.fee_amount, s.tax_amount, s.net_settled,
+                      CAST(s.gross_amount - s.fee_amount - s.tax_amount AS DECIMAL(18,2)),
+                      CAST(s.net_settled - (s.gross_amount - s.fee_amount - s.tax_amount) AS DECIMAL(18,2)),
+                      s.settlement_lag_days, s.settlement_date, s.settled_at, s.created_at, s.updated_at,
+                      NULL, s.batch_id, 'MDR_FEE_DISCREPANCY'
+                  FROM silver.stg_raw_bank_settlements s
+                  WHERE s.net_settled <> (s.gross_amount - s.fee_amount - s.tax_amount)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM quarantine.q_bank_settlements q WHERE q.settlement_id = s.settlement_id
+                    );
+
+                  MERGE INTO silver.dim_merchants_base AS tgt
+                  USING (
+                      SELECT merchant_id, merchant_name, mcc_code, settlement_currency,
+                             contracted_mdr_rate, tax_rate_on_fee, settlement_cycle_days,
+                             status, created_at, updated_at, batch_id
+                      FROM silver.stg_raw_merchants
+                      QUALIFY ROW_NUMBER() OVER (PARTITION BY merchant_id ORDER BY updated_at DESC, loaded_at DESC) = 1
+                  ) AS src
+                  ON tgt.merchant_id = src.merchant_id
+                  WHEN MATCHED AND src.updated_at >= tgt.updated_at THEN UPDATE SET
+                      merchant_name = src.merchant_name, mcc_code = src.mcc_code,
+                      settlement_currency = src.settlement_currency, contracted_mdr_rate = src.contracted_mdr_rate,
+                      tax_rate_on_fee = src.tax_rate_on_fee, settlement_cycle_days = src.settlement_cycle_days,
+                      status = src.status, updated_at = src.updated_at, batch_id = src.batch_id
+                  WHEN NOT MATCHED THEN INSERT VALUES (
+                      src.merchant_id, src.merchant_name, src.mcc_code, src.settlement_currency,
+                      src.contracted_mdr_rate, src.tax_rate_on_fee, src.settlement_cycle_days,
+                      src.status, src.created_at, src.updated_at, src.batch_id
+                  );
+
+                  MERGE INTO silver.fct_orders AS tgt
+                  USING (
+                      SELECT order_id, merchant_id, customer_id, payment_method, currency,
+                             gross_amount, order_status, order_timestamp, created_at, updated_at, batch_id
+                      FROM silver.stg_raw_payment_orders
+                      QUALIFY ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY updated_at DESC, loaded_at DESC) = 1
+                  ) AS src
+                  ON tgt.order_id = src.order_id
+                  WHEN MATCHED AND src.updated_at >= tgt.updated_at THEN UPDATE SET
+                      merchant_id = src.merchant_id, customer_id = src.customer_id,
+                      payment_method = src.payment_method, currency = src.currency,
+                      gross_amount = src.gross_amount, order_status = src.order_status,
+                      order_timestamp = src.order_timestamp, updated_at = src.updated_at, batch_id = src.batch_id
+                  WHEN NOT MATCHED THEN INSERT VALUES (
+                      src.order_id, src.merchant_id, src.customer_id, src.payment_method, src.currency,
+                      src.gross_amount, src.order_status, src.order_timestamp, src.created_at, src.updated_at, src.batch_id
+                  );
+
+                  MERGE INTO silver.fct_gateway_captures AS tgt
+                  USING (
+                      SELECT capture_id, order_id, gateway_name, gateway_txn_id,
+                             captured_amount, gateway_fee_amount, capture_status,
+                             callback_received_at, created_at, updated_at, batch_id
+                      FROM silver.stg_raw_gateway_captures
+                      QUALIFY ROW_NUMBER() OVER (PARTITION BY gateway_txn_id ORDER BY callback_received_at ASC, capture_id ASC) = 1
+                  ) AS src
+                  ON tgt.gateway_txn_id = src.gateway_txn_id
+                  WHEN MATCHED AND src.callback_received_at < tgt.callback_received_at THEN UPDATE SET
+                      capture_id = src.capture_id, order_id = src.order_id, gateway_name = src.gateway_name,
+                      captured_amount = src.captured_amount, gateway_fee_amount = src.gateway_fee_amount,
+                      capture_status = src.capture_status, callback_received_at = src.callback_received_at,
+                      updated_at = src.updated_at, batch_id = src.batch_id
+                  WHEN NOT MATCHED THEN INSERT VALUES (
+                      src.capture_id, src.order_id, src.gateway_name, src.gateway_txn_id,
+                      src.captured_amount, src.gateway_fee_amount, src.capture_status,
+                      src.callback_received_at, src.created_at, src.updated_at, src.batch_id
+                  );
+
+                  MERGE INTO silver.fct_bank_settlements AS tgt
+                  USING (
+                      SELECT settlement_id, order_id, capture_id, settlement_batch_id, settlement_type,
+                             gross_amount, fee_amount, tax_amount, net_settled,
+                             settlement_lag_days, settlement_date, settled_at, created_at, updated_at, batch_id
+                      FROM silver.stg_raw_bank_settlements
+                      WHERE net_settled = (gross_amount - fee_amount - tax_amount)
+                      QUALIFY ROW_NUMBER() OVER (PARTITION BY settlement_id ORDER BY updated_at DESC, loaded_at DESC) = 1
+                  ) AS src
+                  ON tgt.settlement_id = src.settlement_id
+                  WHEN MATCHED AND src.updated_at >= tgt.updated_at THEN UPDATE SET
+                      order_id = src.order_id, capture_id = src.capture_id,
+                      settlement_batch_id = src.settlement_batch_id, settlement_type = src.settlement_type,
+                      gross_amount = src.gross_amount, fee_amount = src.fee_amount,
+                      tax_amount = src.tax_amount, net_settled = src.net_settled,
+                      settlement_lag_days = src.settlement_lag_days, settlement_date = src.settlement_date,
+                      settled_at = src.settled_at, updated_at = src.updated_at, batch_id = src.batch_id
+                  WHEN NOT MATCHED THEN INSERT VALUES (
+                      src.settlement_id, src.order_id, src.capture_id, src.settlement_batch_id, src.settlement_type,
+                      src.gross_amount, src.fee_amount, src.tax_amount, src.net_settled,
+                      src.settlement_lag_days, src.settlement_date, src.settled_at, src.created_at, src.updated_at, src.batch_id
+                  );
+                  """
+              )
+              runner.sync_merchant_scd2()
+
+          runner.conn.close()
+          EOF
+
+      - name: Run dbt debug, build, and test (DuckDB)
+        working-directory: dbt
+        run: |
+          cp profiles.yml.example profiles.yml
+          dbt debug --profiles-dir .
+          dbt build --profiles-dir .
+          dbt test --profiles-dir .

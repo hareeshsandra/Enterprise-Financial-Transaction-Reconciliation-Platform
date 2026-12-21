@@ -1,0 +1,2 @@
+tests/** linguist-detectable=false
+sql/snowflake/** linguist-language=SQL
